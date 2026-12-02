@@ -291,6 +291,48 @@ defmodule SmolNet.StackLossTest do
       assert_link_down(monitor)
     end
 
+    # UDP connect does not wait on the network; the race is a GenServer.call
+    # into the stack that is already queued behind the link's DOWN. Suspend
+    # the stack so that ordering is deterministic, then resume (#145).
+    test "a connect queued behind the link's DOWN returns enetdown" do
+      {stack, link} = blackhole_stack(link_down: :stop)
+      stack_pid = Ref.pids(stack).stack
+      {:ok, socket = {:"$inet", Udp, adapter}} = :gen_udp.open(0, udp_options(stack))
+
+      on_exit(fn -> resume_if_alive(stack_pid) end)
+      :ok = :sys.suspend(stack_pid)
+
+      monitor = Process.monitor(stack_pid)
+      Process.unlink(link)
+      Process.exit(link, :kill)
+
+      assert_eventually(fn ->
+        {:messages, messages} = Process.info(stack_pid, :messages)
+
+        Enum.any?(messages, fn
+          {:DOWN, _ref, :process, ^link, _reason} -> true
+          _message -> false
+        end)
+      end)
+
+      connector = Task.async(fn -> :gen_udp.connect(socket, @peer, 9) end)
+
+      assert_eventually(fn ->
+        {:messages, messages} = Process.info(stack_pid, :messages)
+
+        Enum.any?(messages, fn
+          {:"$gen_call", {^adapter, _tag}, {:socket_connect, _, _, :datagram, _, _}} -> true
+          _message -> false
+        end)
+      end)
+
+      :ok = :sys.resume(stack_pid)
+      assert {:error, :enetdown} = Task.await(connector, @wait_1s)
+
+      assert_receive {:DOWN, ^monitor, :process, ^stack_pid, {:shutdown, {:link_down, :killed}}},
+                     @wait_1s
+    end
+
     test "an active owner gets udp_error enetdown" do
       {stack, link} = blackhole_stack(link_down: :stop)
       {:ok, socket} = :gen_udp.open(0, udp_options(stack, active: true))
@@ -465,6 +507,12 @@ defmodule SmolNet.StackLossTest do
         Process.sleep(5)
         do_assert_eventually(check, deadline)
     end
+  end
+
+  defp resume_if_alive(pid) do
+    :sys.resume(pid)
+  catch
+    :exit, _reason -> :ok
   end
 
   defp stop_all_stacks do

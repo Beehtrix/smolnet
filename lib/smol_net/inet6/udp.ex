@@ -328,7 +328,9 @@ defmodule SmolNet.Inet6.Udp do
       {:keep_state, %{data | peer: endpoint}, [{:reply, from, :ok}]}
     else
       {:error, reason} ->
-        {:keep_state_and_data, [{:reply, from, {:error, translate_reason(reason)}}]}
+        # A connect in flight when the stack is lost sees only `:closed` from
+        # the dead stack; `io_reason/2` turns that into `:enetdown` (#145).
+        {:keep_state_and_data, [{:reply, from, {:error, io_reason(reason, data)}}]}
     end
   end
 
